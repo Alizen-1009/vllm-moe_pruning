@@ -31,6 +31,10 @@ def register_vllm_serve_api_routers(app: FastAPI):
 
     attach_tokenize_router(app)
 
+    # RIY API runs as a standalone HTTP server on port 8019 in the
+    # EngineCore worker process (not via FastAPI in the APIServer process).
+    # See vllm/model_executor/layers/fused_moe/riy.py
+
 
 def register_vllm_dev_api_routers(app: FastAPI):
     logger.warning(
