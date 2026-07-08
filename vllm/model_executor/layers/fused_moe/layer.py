@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -23,6 +25,10 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.expert_map_manager import (
     ExpertMapManager,
+)
+from vllm.model_executor.layers.fused_moe.riy import (
+    build_riy_prune_map,
+    get_riy_state,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
@@ -276,6 +282,34 @@ def FusedMoE(
         rocm_aiter_enabled=rocm_aiter_ops.is_fused_moe_enabled() and is_act_and_mul,
     )
 
+    # RIY: register this MoE layer for expert monitoring and resolve the
+    # pruning logit mask from the configured profile. See riy.py.
+    riy_layer_idx = -1
+    riy_match = re.search(r"layers\.(\d+)\.", prefix)
+    if riy_match is not None:
+        riy_layer_idx = int(riy_match.group(1))
+        riy_quant = quant_config.__class__.__name__ if quant_config else ""
+        get_riy_state().register_layer(
+            riy_layer_idx,
+            global_num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            quantization=riy_quant,
+        )
+
+    # RIY: pruning logit mask masks pruned experts out of routing (functional
+    # pruning). NOTE: the original VRAM-saving path (reducing local_num_experts
+    # and rewriting the expert map) is not ported — expert placement is now
+    # owned by ExpertMapManager and needs separate re-engineering.
+    riy_prune_mask = None
+    riy_profile = os.environ.get("RIY_EXPERT_PROFILE", "") or (
+        vllm_config.parallel_config.riy_expert_profile or ""
+    )
+    if riy_profile and os.path.exists(riy_profile) and riy_layer_idx >= 0:
+        _, _, riy_prune_mask = build_riy_prune_map(
+            riy_layer_idx, global_num_experts, riy_profile
+        )
+
     # TODO(bnell): we should not have to create a router if the kernel is
     # monolithic.
     if router is None:
@@ -283,6 +317,7 @@ def FusedMoE(
             top_k=top_k,
             global_num_experts=global_num_experts,
             eplb_state=eplb_state,
+            layer_idx=riy_layer_idx,
             renormalize=renormalize,
             use_grouped_topk=use_grouped_topk,
             num_expert_group=num_expert_group,
@@ -316,6 +351,41 @@ def FusedMoE(
             num_logical_experts=logical_num_experts,
             hash_indices_table=hash_indices_table,
         )
+
+    # RIY: wire the pruning mask and monitoring stat tensors onto the router.
+    # FusedMoERouter is a plain ABC (not an nn.Module), so these are held as
+    # attribute references to persistent GPU tensors rather than buffers.
+    riy_device = vllm_config.device_config.device
+    if riy_prune_mask is not None and hasattr(router, "prune_logit_mask"):
+        router.prune_logit_mask = riy_prune_mask.to(riy_device)
+
+    if (
+        riy_layer_idx >= 0
+        and os.environ.get("VLLM_RIY_MONITOR", "0") == "1"
+        and hasattr(router, "riy_freq_view")
+    ):
+        riy_state = get_riy_state()
+        if riy_state.enabled:
+            riy_total_layers = 0
+            hf_config = getattr(vllm_config.model_config, "hf_config", None)
+            if hf_config is not None:
+                riy_total_layers = getattr(hf_config, "num_hidden_layers", 0)
+                if not riy_total_layers:
+                    text_config = getattr(hf_config, "text_config", None)
+                    if text_config is not None:
+                        riy_total_layers = getattr(
+                            text_config, "num_hidden_layers", 0
+                        )
+            if not riy_state._tensors_initialized:
+                riy_state.initialize_tensors(
+                    riy_device, num_layers=riy_total_layers
+                )
+            freq_view = riy_state.get_freq_view(riy_layer_idx)
+            weight_view = riy_state.get_weight_view(riy_layer_idx)
+            if freq_view is not None:
+                router.riy_freq_view = freq_view
+                router.riy_weight_view = weight_view
+                router.riy_collecting_flag = riy_state._collecting_flag
 
     if params_dtype is None:
         params_dtype = torch.get_default_dtype()
