@@ -1,17 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+
 from abc import abstractmethod
 from collections.abc import Callable
 
 import torch
 
 from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.model_executor.layers.fused_moe.riy import (
+    apply_riy_mask,
+    get_riy_state,
+)
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
     FusedMoERouter,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+_riy_monitor_enabled = os.environ.get("VLLM_RIY_MONITOR", "0") == "1"
+
+
+def _is_capturing() -> bool:
+    """Check if we're inside torch.compile tracing.
+
+    During tracing, we must not perform side-effect ops (scatter_add_ on
+    non-graph tensors, HTTP calls, etc.).
+
+    Note: we only check torch.compiler.is_compiling(), NOT
+    torch.cuda.is_current_stream_capturing(). The latter returns True
+    during both CUDA graph capture AND replay, which would permanently
+    block RIY stats. The scatter_add_ on separate tensors is safe
+    during graph replay (it's just not captured into the graph).
+    """
+    return torch.compiler.is_compiling()
 
 if current_platform.is_cuda_alike():
 
@@ -170,6 +193,7 @@ class BaseRouter(FusedMoERouter):
         top_k: int,
         global_num_experts: int,
         eplb_state: EplbLayerState | None = None,
+        layer_idx: int = -1,
     ):
         """
         Args:
@@ -181,6 +205,13 @@ class BaseRouter(FusedMoERouter):
         self.top_k = top_k
         self.global_num_experts = global_num_experts
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
+        self.layer_idx = layer_idx
+        # RIY compiled stats views (set by FusedMoE.__init__)
+        self.riy_freq_view: torch.Tensor | None = None
+        self.riy_weight_view: torch.Tensor | None = None
+        self.riy_collecting_flag: torch.Tensor | None = None
+        # RIY logit mask: -inf for pruned experts (set by FusedMoE.__init__)
+        self.prune_logit_mask: torch.Tensor | None = None
 
     def set_capture_fn(self, capture_fn: Callable[[torch.Tensor], None] | None) -> None:
         """Set a capture callback for logical routed expert IDs."""
@@ -287,10 +318,34 @@ class BaseRouter(FusedMoERouter):
         # Step 1: Validate EPLB state
         self._validate_eplb_state()
 
+        # Step 2b: RIY — mask pruned expert logits before routing
+        if self.prune_logit_mask is not None:
+            router_logits = router_logits + self.prune_logit_mask
+
         # Step 2: Compute routing (delegated to subclass)
         topk_weights, topk_ids = self._compute_routing(
             hidden_states, router_logits, topk_indices_dtype, input_ids=input_ids
         )
+
+        # Step 3b: RIY — stats on registered buffers (graph-compatible)
+        if self.riy_freq_view is not None:
+            _ids = topk_ids.reshape(-1).long()
+            _cf = self.riy_collecting_flag.long().expand(_ids.shape[0])
+            self.riy_freq_view.scatter_add_(0, _ids, _cf)
+            _w = topk_weights.reshape(-1).to(self.riy_weight_view.dtype)
+            _cf_f = self.riy_collecting_flag.float().expand(_w.shape[0])
+            self.riy_weight_view.scatter_add_(0, _ids, _w * _cf_f)
+
+        # Step 3c: RIY — mask + HTTP server (only with VLLM_RIY_MONITOR=1)
+        if not _is_capturing() and _riy_monitor_enabled:
+            riy = get_riy_state()
+            if riy.enabled and self.layer_idx >= 0:
+                riy.on_forward()
+                mask_t = riy.get_mask_tensor(self.layer_idx)
+                if mask_t is not None:
+                    mask_t = mask_t.to(topk_ids.device)
+                    topk_weights = apply_riy_mask(
+                        topk_weights, topk_ids, mask_t)
 
         # Capture logical ids before EPLB mapping.
         if self.capture_fn is not None:
