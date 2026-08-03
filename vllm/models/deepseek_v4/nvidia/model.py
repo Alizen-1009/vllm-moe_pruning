@@ -72,6 +72,12 @@ from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
 )
 from vllm.models.deepseek_v4.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.models.deepseek_v4.nvidia.ops.prepare_megamoe import prepare_megamoe_inputs
+from vllm.models.deepseek_v4.nvidia.dynashape_runtime import (
+    apply_variable_k,
+    calibrated_correction_bias,
+    load_normalized_prior,
+    runtime_parameters,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -521,6 +527,11 @@ class DeepseekV4MoE(nn.Module):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.prefix = prefix
+        self.layer_id = extract_layer_index(prefix)
+        self.capture_fn: Callable[[torch.Tensor], None] | None = None
+        self.dynashape_beta, self.dynashape_tau, self.dynashape_k_min = (
+            runtime_parameters()
+        )
         self.use_mega_moe = (
             vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
         )
@@ -561,7 +572,15 @@ class DeepseekV4MoE(nn.Module):
 
         self.gate.e_score_correction_bias = None
         self.gate.tid2eid = None
-        is_hash_moe = extract_layer_index(prefix) < config.num_hash_layers
+        is_hash_moe = self.layer_id < config.num_hash_layers
+        dynashape_prior = (
+            None
+            if is_hash_moe
+            else load_normalized_prior(self.layer_id, config.n_routed_experts)
+        )
+        self.register_buffer(
+            "dynashape_prior", dynashape_prior, persistent=False
+        )
         self.hash_indices_dtype = torch.int64 if self.use_mega_moe else torch.int32
         if is_hash_moe:
             # hash MoE doesn't use e_score_correction_bias
@@ -690,6 +709,11 @@ class DeepseekV4MoE(nn.Module):
             num_redundant_experts=eplb_config.num_redundant_experts,
         )
 
+    def set_capture_fn(
+        self, capture_fn: Callable[[torch.Tensor], None] | None
+    ) -> None:
+        self.capture_fn = capture_fn
+
     def forward(
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -701,13 +725,20 @@ class DeepseekV4MoE(nn.Module):
 
         org_shape = hidden_states.shape
         router_logits, _ = self.gate(hidden_states)
+        correction_bias = (
+            self.gate.e_score_correction_bias.data
+            if self.gate.e_score_correction_bias is not None
+            else None
+        )
+        if self.gate.tid2eid is None:
+            correction_bias = calibrated_correction_bias(
+                correction_bias, self.dynashape_prior, self.dynashape_beta
+            )
         topk_weights, topk_ids = fused_topk_bias(
             hidden_states=hidden_states,
             gating_output=router_logits,
             scoring_func=self.scoring_func,
-            e_score_correction_bias=self.gate.e_score_correction_bias.data
-            if self.gate.e_score_correction_bias is not None
-            else None,
+            e_score_correction_bias=correction_bias,
             topk=self.n_activated_experts,
             renormalize=self.renormalize,
             indices_type=self.hash_indices_dtype,
@@ -715,6 +746,15 @@ class DeepseekV4MoE(nn.Module):
             hash_indices_table=self.gate.tid2eid,
             routed_scaling_factor=self.routed_scaling_factor,
         )
+        if self.gate.tid2eid is None and self.dynashape_tau < 1.0:
+            topk_weights, topk_ids, _ = apply_variable_k(
+                topk_weights,
+                topk_ids,
+                tau=self.dynashape_tau,
+                k_min=self.dynashape_k_min,
+            )
+        if self.capture_fn is not None:
+            self.capture_fn(topk_ids)
         activation_clamp = (
             float(self.swiglu_limit) if self.swiglu_limit is not None else None
         )

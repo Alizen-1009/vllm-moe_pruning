@@ -7719,6 +7719,19 @@ class GPUModelRunner(
             BaseRouter,
         )
 
+        # DeepSeek-V4 MegaMoE bypasses MoERunner/BaseRouter and needs a
+        # direct capture binding. Its forward path invokes this callback
+        # after DynaSHAPE masking, so -1 slots represent skipped work.
+        for module in self.model.modules():
+            if module.__class__.__name__ != "DeepseekV4MoE":
+                continue
+            layer_id = module.layer_id
+
+            def _capture_ds_v4(topk_ids, _layer_id=layer_id, _capturer=capturer):
+                _capturer.capture(_layer_id, topk_ids)
+
+            module.set_capture_fn(_capture_ds_v4)
+
         for module in self.model.modules():
             if not isinstance(module, MoERunner):
                 continue

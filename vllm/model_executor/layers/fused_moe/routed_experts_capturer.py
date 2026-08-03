@@ -282,11 +282,11 @@ class RoutedExpertsManager:
         num_experts = get_num_experts(hf_config)
         num_experts_per_tok = _get_num_experts_per_tok(hf_config)
         max_num_slots = kv_cache_config.num_blocks * self.block_size
-        # Expert IDs are 0..num_experts-1; uint8 fits 256 distinct
-        # values so the boundary is ``<= 256`` (NOT ``< 256``). Keeping
-        # this narrow matters because the slot buffer is sized for the
-        # whole block pool and can reach multiple GB.
-        expert_id_dtype = np.uint8 if num_experts <= 256 else np.uint16
+        # Reserve the maximum representable value as a dynamic-K padding
+        # sentinel. 256 experts therefore require uint16: valid IDs are
+        # 0..255 and 65535 represents a physically skipped slot.
+        expert_id_dtype = np.uint8 if num_experts < 255 else np.uint16
+        self.invalid_expert_id = np.iinfo(expert_id_dtype).max
         self.routed_experts_by_slot = np.zeros(
             (
                 max_num_slots,
@@ -312,7 +312,10 @@ class RoutedExpertsManager:
         indexing handles repeated / out-of-order indices. Called once
         per scheduler step in ``update_from_output``.
         """
-        self.routed_experts_by_slot[slot_mapping] = data
+        encoded = np.where(data < 0, self.invalid_expert_id, data).astype(
+            self.routed_experts_by_slot.dtype, copy=False
+        )
+        self.routed_experts_by_slot[slot_mapping] = encoded
 
     def get(
         self,
